@@ -6,6 +6,7 @@
 // (UIPI blocks SetWindowLong/SetWindowPos with ERROR_ACCESS_DENIED), the tool
 // relaunches itself through the UAC "runas" verb and pipes its output back.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
@@ -118,6 +119,7 @@ struct Options {
     force: bool,
     watch_secs: u64,
     no_elevate: bool,
+    interactive: bool,
 }
 
 fn print_help() {
@@ -134,6 +136,7 @@ fn print_help() {
         "OPTIONS:",
         "    -s, --size WxH    window outer size in pixels (default: --percent of the work area)",
         "    -p, --percent N   size as percent of the monitor work area (default 85)",
+        "    -i, --interactive pick windows from a live list (default when no target)",
         "        --list        only list matching windows, do not touch them",
         "        --force       windowify even if the window does not look fullscreen/borderless",
         "        --watch N     keep watching for N seconds and re-apply if the app reverts",
@@ -158,6 +161,7 @@ fn parse_opts(args: &[String]) -> Result<Options, String> {
         force: false,
         watch_secs: 0,
         no_elevate: false,
+        interactive: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -167,6 +171,7 @@ fn parse_opts(args: &[String]) -> Result<Options, String> {
                 print_help();
                 std::process::exit(0);
             }
+            "-i" | "--interactive" => o.interactive = true,
             "--list" => o.list_only = true,
             "--force" => o.force = true,
             "--no-elevate" => o.no_elevate = true,
@@ -200,7 +205,8 @@ fn parse_opts(args: &[String]) -> Result<Options, String> {
         i += 1;
     }
     if o.targets.is_empty() && !o.list_only {
-        return Err("no PID or process name given".into());
+        // no target at all -> interactive picker
+        o.interactive = true;
     }
     Ok(o)
 }
@@ -405,52 +411,57 @@ fn is_system_class(c: &str) -> bool {
             | "SysShadow"
             | "ForegroundStaging"
             | "MultitaskingViewFrame"
+            | "XamlExplorerHostIslandWindow"
+            | "ApplicationFrameWindow"
+            | "ThumbnailDeviceHelperWnd"
+            | "TaskListThumbnailWnd"
+            | "IME"
+            | "MSCTFIME UI"
     ) || c.starts_with("ShadowWnd@")
 }
 
 // ---------------------------------------------------------------- core
 
-struct Ctx<'a> {
-    pids: &'a [u32],
-    opts: &'a Options,
-    out: &'a mut Out,
-    matched: u32,
-    changed: u32,
-    denied: u32,
+#[derive(Clone)]
+struct WinInfo {
+    hwnd: HWND,
+    pid: u32,
+    class: String,
+    title: String,
+    style: u32,
+    rect: RECT,
+    fullscreenish: bool,
 }
 
-struct SweepResult {
-    matched: u32,
-    changed: u32,
-    denied: u32,
-}
-
-fn sweep(pids: &[u32], opts: &Options, out: &mut Out) -> SweepResult {
-    let mut ctx = Ctx {
-        pids,
-        opts,
-        out,
-        matched: 0,
-        changed: 0,
-        denied: 0,
-    };
-    unsafe {
-        EnumWindows(Some(enum_cb), &mut ctx as *mut _ as LPARAM);
+fn is_fullscreenish(hwnd: HWND, style: u32, rect: &RECT) -> bool {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return false;
     }
-    SweepResult {
-        matched: ctx.matched,
-        changed: ctx.changed,
-        denied: ctx.denied,
-    }
+    let (mon, _work) = unsafe { monitor_rects(hwnd) };
+    let mw = (mon.right - mon.left).max(1);
+    let mh = (mon.bottom - mon.top).max(1);
+    let covers = w as i64 * 100 >= mw as i64 * 97 && h as i64 * 100 >= mh as i64 * 97;
+    let borderless =
+        (style & WS_CAPTION) == 0 && (style & WS_THICKFRAME) == 0 && w > 100 && h > 100;
+    covers || borderless
 }
 
-unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let ctx = &mut *(lparam as *mut Ctx);
+struct CollectCtx<'a> {
+    pids: Option<&'a [u32]>,
+    wins: &'a mut Vec<WinInfo>,
+}
+
+unsafe extern "system" fn collect_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut CollectCtx);
 
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut pid);
-    if !ctx.pids.contains(&pid) {
-        return 1;
+    if let Some(p) = ctx.pids {
+        if !p.contains(&pid) {
+            return 1;
+        }
     }
     if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
         return 1;
@@ -468,130 +479,368 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let rect = window_rect(hwnd);
     let w = rect.right - rect.left;
     let h = rect.bottom - rect.top;
-    if w <= 0 || h <= 0 {
+    // skip 1x1 helper windows and tiny toolbars
+    if w < 80 || h < 60 {
         return 1;
     }
 
-    let (mon, work) = monitor_rects(hwnd);
-    let mw = (mon.right - mon.left).max(1);
-    let mh = (mon.bottom - mon.top).max(1);
-    let covers_monitor = w as i64 * 100 >= mw as i64 * 97 && h as i64 * 100 >= mh as i64 * 97;
-    let borderless =
-        (style & WS_CAPTION) == 0 && (style & WS_THICKFRAME) == 0 && w > 100 && h > 100;
-    let fullscreenish = covers_monitor || borderless;
-
-    ctx.matched += 1;
-
-    if ctx.opts.list_only {
-        ctx.out.line(&format!(
-            "  hwnd 0x{:X}  pid {}  class {}  \"{}\"",
-            hwnd as usize, pid, class, window_title(hwnd)
-        ));
-        ctx.out.line(&format!(
-            "    style 0x{:08X}  rect {}x{}@({},{})  fullscreen-ish={}",
-            style, w, h, rect.left, rect.top, fullscreenish
-        ));
-        return 1;
-    }
-
-    if !fullscreenish && !ctx.opts.force {
-        ctx.out.line(&format!(
-            "  skip hwnd 0x{:X} pid {} class {} (already a normal window; use --force to override)",
-            hwnd as usize, pid, class
-        ));
-        return 1;
-    }
-
-    // ---- compute target geometry
-    let work_w = (work.right - work.left).max(200);
-    let work_h = (work.bottom - work.top).max(200);
-    let (mut tw, mut th) = match ctx.opts.size {
-        Some(s) => s,
-        None => {
-            let p = ctx.opts.percent as i64;
-            (
-                ((work_w as i64 * p) / 100).max(640) as i32,
-                ((work_h as i64 * p) / 100).max(480) as i32,
-            )
-        }
-    };
-    tw = tw.clamp(200, work_w);
-    th = th.clamp(150, work_h);
-    let tx = work.left + (work_w - tw) / 2;
-    let ty = work.top + (work_h - th) / 2;
-
-    // ---- restyle: drop WS_POPUP, add a real frame
-    let new_style =
-        ((style & !WS_POPUP) | WS_OVERLAPPEDWINDOW_U | WS_VISIBLE | WS_CLIPSIBLINGS) as i32;
-
-    SetLastError(0);
-    let prev = SetWindowLongW(hwnd, GWL_STYLE, new_style);
-    if prev == 0 {
-        let err = GetLastError();
-        if err != 0 {
-            if err == 5 {
-                ctx.denied += 1;
-            }
-            ctx.out.line(&format!(
-                "  FAIL hwnd 0x{:X} pid {} class {}: SetWindowLongW error {} ({}); try running elevated",
-                hwnd as usize,
-                pid,
-                class,
-                err,
-                if err == 5 { "access denied / higher integrity target" } else { "win32" }
-            ));
-            return 1;
-        }
-    }
-
-    ShowWindow(hwnd, SW_RESTORE);
-    let ok = SetWindowPos(
+    let fullscreenish = is_fullscreenish(hwnd, style, &rect);
+    ctx.wins.push(WinInfo {
         hwnd,
-        null_mut(),
-        tx,
-        ty,
-        tw,
-        th,
-        SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW,
-    );
-
-    let style_now = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-    let rect_now = window_rect(hwnd);
-    let nw = rect_now.right - rect_now.left;
-    let nh = rect_now.bottom - rect_now.top;
-
-    if ok == 0 {
-        let err = GetLastError();
-        if err == 5 {
-            ctx.denied += 1;
-        }
-        ctx.out.line(&format!(
-            "  FAIL hwnd 0x{:X} pid {} class {}: SetWindowPos error {}",
-            hwnd as usize,
-            pid,
-            class,
-            err
-        ));
-        return 1;
-    }
-
-    ctx.changed += 1;
-    ctx.out.line(&format!(
-        "  OK   hwnd 0x{:X}  pid {}  class {}  \"{}\"",
-        hwnd as usize,
         pid,
         class,
-        window_title(hwnd)
-    ));
-    ctx.out.line(&format!(
-        "       style 0x{:08X} -> 0x{:08X}",
-        style, style_now
-    ));
-    ctx.out.line(&format!(
-        "       rect  {}x{}@({},{}) -> {}x{}@({},{})",
-        w, h, rect.left, rect.top, nw, nh, rect_now.left, rect_now.top
-    ));
+        title: window_title(hwnd),
+        style,
+        rect,
+        fullscreenish,
+    });
     1
+}
+
+fn collect_windows(pids: Option<&[u32]>) -> Vec<WinInfo> {
+    let mut wins = Vec::new();
+    let mut ctx = CollectCtx {
+        pids,
+        wins: &mut wins,
+    };
+    unsafe {
+        EnumWindows(Some(collect_cb), &mut ctx as *mut _ as LPARAM);
+    }
+    wins
+}
+
+struct ApplyResult {
+    ok: bool,
+    denied: bool,
+}
+
+fn apply_to_window(w: &WinInfo, opts: &Options, out: &mut Out) -> ApplyResult {
+    unsafe {
+        let hwnd = w.hwnd;
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let rect = window_rect(hwnd);
+        let w0 = rect.right - rect.left;
+        let h0 = rect.bottom - rect.top;
+        let (mon, work) = monitor_rects(hwnd);
+        let mw = (mon.right - mon.left).max(1);
+        let mh = (mon.bottom - mon.top).max(1);
+
+        // ---- compute target geometry on the monitor work area
+        let work_w = (work.right - work.left).max(200);
+        let work_h = (work.bottom - work.top).max(200);
+        let (mut tw, mut th) = match opts.size {
+            Some(s) => s,
+            None => {
+                let p = opts.percent as i64;
+                (
+                    ((work_w as i64 * p) / 100).max(640) as i32,
+                    ((work_h as i64 * p) / 100).max(480) as i32,
+                )
+            }
+        };
+        tw = tw.clamp(200, work_w);
+        th = th.clamp(150, work_h);
+        let tx = work.left + (work_w - tw) / 2;
+        let ty = work.top + (work_h - th) / 2;
+
+        // ---- restyle: drop WS_POPUP, add a real frame
+        let new_style =
+            ((style & !WS_POPUP) | WS_OVERLAPPEDWINDOW_U | WS_VISIBLE | WS_CLIPSIBLINGS) as i32;
+
+        SetLastError(0);
+        let prev = SetWindowLongW(hwnd, GWL_STYLE, new_style);
+        if prev == 0 {
+            let err = GetLastError();
+            if err != 0 {
+                out.line(&format!(
+                    "  FAIL hwnd 0x{:X} pid {} class {}: SetWindowLongW error {} ({}); try running elevated",
+                    hwnd as usize,
+                    w.pid,
+                    w.class,
+                    err,
+                    if err == 5 { "access denied / higher integrity target" } else { "win32" }
+                ));
+                return ApplyResult { ok: false, denied: err == 5 };
+            }
+        }
+
+        ShowWindow(hwnd, SW_RESTORE);
+        let ok = SetWindowPos(
+            hwnd,
+            null_mut(),
+            tx,
+            ty,
+            tw,
+            th,
+            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW,
+        );
+
+        let style_now = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let rect_now = window_rect(hwnd);
+        let nw = rect_now.right - rect_now.left;
+        let nh = rect_now.bottom - rect_now.top;
+
+        if ok == 0 {
+            let err = GetLastError();
+            out.line(&format!(
+                "  FAIL hwnd 0x{:X} pid {} class {}: SetWindowPos error {}",
+                hwnd as usize, w.pid, w.class, err
+            ));
+            return ApplyResult { ok: false, denied: err == 5 };
+        }
+
+        let _ = mw;
+        let _ = mh;
+        out.line(&format!(
+            "  OK   hwnd 0x{:X}  pid {}  class {}  \"{}\"",
+            hwnd as usize, w.pid, w.class, window_title(hwnd)
+        ));
+        out.line(&format!(
+            "       style 0x{:08X} -> 0x{:08X}",
+            style, style_now
+        ));
+        out.line(&format!(
+            "       rect  {}x{}@({},{}) -> {}x{}@({},{})",
+            w0, h0, rect.left, rect.top, nw, nh, rect_now.left, rect_now.top
+        ));
+        ApplyResult { ok: true, denied: false }
+    }
+}
+
+struct SweepResult {
+    matched: u32,
+    changed: u32,
+    denied: u32,
+}
+
+fn sweep(pids: &[u32], opts: &Options, out: &mut Out) -> SweepResult {
+    let wins = collect_windows(Some(pids));
+    let mut r = SweepResult {
+        matched: 0,
+        changed: 0,
+        denied: 0,
+    };
+    for w in &wins {
+        r.matched += 1;
+        if opts.list_only {
+            out.line(&format!(
+                "  hwnd 0x{:X}  pid {}  class {}  \"{}\"",
+                w.hwnd as usize, w.pid, w.class, w.title
+            ));
+            out.line(&format!(
+                "    style 0x{:08X}  rect {}x{}@({},{})  fullscreen-ish={}",
+                w.style,
+                w.rect.right - w.rect.left,
+                w.rect.bottom - w.rect.top,
+                w.rect.left,
+                w.rect.top,
+                w.fullscreenish
+            ));
+            continue;
+        }
+        if !w.fullscreenish && !opts.force {
+            out.line(&format!(
+                "  skip hwnd 0x{:X} pid {} class {} (already a normal window; use --force to override)",
+                w.hwnd as usize, w.pid, w.class
+            ));
+            continue;
+        }
+        let a = apply_to_window(w, opts, out);
+        if a.ok {
+            r.changed += 1;
+        }
+        if a.denied {
+            r.denied += 1;
+        }
+    }
+    r
+}
+
+// ---------------------------------------------------------------- elevation (detached, for -i)
+
+fn relaunch_elevated_detached(args: &[String]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
+    let params_s = args
+        .iter()
+        .map(|a| quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let verb = wide("runas");
+    let file = wide(&exe.to_string_lossy());
+    let params_w = wide(&params_s);
+
+    unsafe {
+        let mut sei: SHELLEXECUTEINFOW = zeroed();
+        sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpParameters = params_w.as_ptr();
+        sei.nShow = SW_SHOWNORMAL;
+
+        if ShellExecuteExW(&mut sei) == 0 {
+            let err = GetLastError();
+            return Err(match err {
+                1223 => "用户取消了 UAC 提权".to_string(),
+                _ => format!("ShellExecuteExW failed, error {}", err),
+            });
+        }
+        if !sei.hProcess.is_null() {
+            CloseHandle(sei.hProcess);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- interactive
+
+fn trunc(s: &str, n: usize) -> String {
+    let mut t = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i >= n {
+            t.push('~');
+            break;
+        }
+        t.push(c);
+    }
+    t
+}
+
+fn interactive_session(opts: &Options, args: &[String]) {
+    let mut out = Out::console();
+    out.line(&format!(
+        "forcewindowed {}  interactive  (elevated: {})",
+        env!("CARGO_PKG_VERSION"),
+        is_elevated()
+    ));
+
+    if !is_elevated() && !opts.no_elevate {
+        print!("当前未提权，高权限进程的窗口会被拒绝访问。以管理员身份重启本工具？[Y/n] ");
+        let _ = std::io::stdout().flush();
+        let mut ans = String::new();
+        if std::io::stdin().read_line(&mut ans).is_ok() {
+            let a = ans.trim().to_ascii_lowercase();
+            if a.is_empty() || a == "y" || a == "yes" {
+                match relaunch_elevated_detached(args) {
+                    Ok(()) => {
+                        println!("已请求提权，请在新窗口中继续操作（此窗口可关闭）。");
+                        std::process::exit(0);
+                    }
+                    Err(e) => println!("[elevate] {}，继续以当前权限运行。", e),
+                }
+            }
+        }
+    }
+
+    loop {
+        let procs = snapshot_processes();
+        let pmap: HashMap<u32, String> = procs.into_iter().collect();
+        let mut wins = collect_windows(None);
+        wins.sort_by_key(|w| (!w.fullscreenish, w.pid, w.hwnd as usize));
+
+        println!();
+        println!("  #   FLAG  {:>6}  {:<16} {:<11} {}", "PID", "PROCESS", "SIZE", "TITLE");
+        println!("  {}", "-".repeat(84));
+        if wins.is_empty() {
+            println!("  (没有可操作的顶层窗口)");
+        }
+        for (i, w) in wins.iter().enumerate() {
+            let proc = pmap
+                .get(&w.pid)
+                .cloned()
+                .unwrap_or_else(|| "?".to_string());
+            println!(
+                "  {:<3} {:<4}  {:>6}  {:<16} {:<11} {}",
+                i + 1,
+                if w.fullscreenish { "FULL" } else { "-" },
+                w.pid,
+                trunc(&proc, 16),
+                format!("{}x{}", w.rect.right - w.rect.left, w.rect.bottom - w.rect.top),
+                trunc(&w.title, 40)
+            );
+        }
+
+        print!(
+            "\n输入编号(空格/逗号分隔) | a=全部全屏 | r=刷新 | q=退出 > "
+        );
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let low = line.to_ascii_lowercase();
+        if low == "q" || low == "quit" || low == "exit" {
+            break;
+        }
+        if low == "r" || low == "refresh" {
+            continue;
+        }
+
+        let mut pick: Vec<usize> = Vec::new();
+        if low == "a" || low == "all" || low == "*" {
+            for (i, w) in wins.iter().enumerate() {
+                if w.fullscreenish {
+                    pick.push(i);
+                }
+            }
+            if pick.is_empty() {
+                println!("当前没有全屏/无边框窗口。");
+                continue;
+            }
+        } else {
+            for tok in line.split(|c: char| c == ',' || c == '，' || c.is_whitespace()) {
+                let tok = tok.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                match tok.parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= wins.len() => {
+                        if !pick.contains(&(n - 1)) {
+                            pick.push(n - 1);
+                        }
+                    }
+                    Ok(n) => println!("编号 {} 超出范围 (1-{})", n, wins.len()),
+                    Err(_) => println!("无法识别的输入 '{}'", tok),
+                }
+            }
+        }
+        if pick.is_empty() {
+            continue;
+        }
+
+        let mut okc = 0u32;
+        let mut denied = 0u32;
+        for idx in pick {
+            let w = &wins[idx];
+            println!();
+            println!(
+                ">> #{} pid {} {} \"{}\"",
+                idx + 1,
+                w.pid,
+                w.class,
+                w.title
+            );
+            let r = apply_to_window(w, opts, &mut out);
+            if r.ok {
+                okc += 1;
+            }
+            if r.denied {
+                denied += 1;
+            }
+        }
+        println!();
+        println!("完成: {} 个成功, {} 个被拒绝", okc, denied);
+        if denied > 0 && !is_elevated() {
+            println!("提示: 被拒绝的窗口属于更高权限进程，可重新运行并选择以管理员身份重启。");
+        }
+    }
+    println!("bye");
 }
 
 // ---------------------------------------------------------------- main
@@ -632,6 +881,11 @@ fn main() {
             std::process::exit(2);
         }
     };
+
+    if opts.interactive {
+        interactive_session(&opts, &args);
+        std::process::exit(0);
+    }
 
     // Only elevated processes can touch windows of higher-integrity targets
     // (UIPI). Try normal mode first when possible and switch to a UAC-elevated

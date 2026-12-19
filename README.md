@@ -29,6 +29,7 @@ ARGS:
 OPTIONS:
     -s, --size WxH    指定窗口外框尺寸（像素）
     -p, --percent N   按显示器工作区百分比取尺寸，默认 85（最小 640x480）
+    -i, --interactive 交互模式：实时列出所有可见顶层窗口，挑编号处理（不带任何参数时默认进入）
         --list        只列出匹配到的窗口，不做修改
         --force       即使窗口看起来已经是普通窗口也强制改一遍
         --watch N     持续监控 N 秒，窗口若被应用改回全屏就再次还原
@@ -44,7 +45,39 @@ forcewindowed ETSShell.exe --size 1280x800
 forcewindowed 26292 --percent 80       # 按 PID
 forcewindowed ETSShell --list          # 先看看会动哪些窗口
 forcewindowed ETSShell --watch 30      # 应用顽强重置全屏时用
+forcewindowed                           # 不带参数 = 交互模式
+forcewindowed -i                       # 同上，可再叠加 --percent / --size
 ```
+
+## 交互模式
+
+`forcewindowed`（不带参数）或 `forcewindowed -i` 进入交互选择，实时枚举所有可见顶层窗口：
+
+```
+  #   FLAG     PID  PROCESS          SIZE        TITLE
+  ------------------------------------------------------------------------------------
+  1   FULL   29116  powershell.exe   2561x1440   fw-test-fullscreen
+  2   -      24216  Weixin.exe       1162x838    微信
+  3   -      27196  WindowsTerminal.~ 1752x936   π - EtsViewer
+
+输入编号(空格/逗号分隔) | a=全部全屏 | r=刷新 | q=退出 >
+```
+
+- `FULL` = 命中全屏/无边框判定（排序时排在最前），`-` = 普通窗口
+- 输入 `1`、`1 3`、`1,3` 处理指定窗口；`a` 处理当前所有 FULL 窗口
+- `r` 重新枚举，`q` 退出；处理完会自动刷新列表，可连续操作
+- 启动时未提权会问一句「以管理员身份重启本工具？[Y/n]」，默认 Y 会通过 UAC 在新窗口里打开提权后的交互会话；
+  选 n 也能用，只是高权限进程的窗口会报 `被拒绝`，并提示原因
+- 交互模式下指定编号即视为显式选择，不再要求窗口必须像全屏
+
+## 安全过滤
+
+自动跳过这些窗口，避免误伤系统壳和后台 helper：
+
+- 不可见、最小化、有 owner 的窗口（对话框/提示框/阴影窗）、宽<80 或高<60 的 1x1 helper / 小工具条
+- 类名：`Progman`、`WorkerW`、`Shell_TrayWnd`、`Shell_SecondaryTrayWnd`、`Windows.UI.Core.CoreWindow`、
+  `SysShadow`、`ForegroundStaging`、`MultitaskingViewFrame`、`XamlExplorerHostIslandWindow`、`ApplicationFrameWindow`、
+  `ThumbnailDeviceHelperWnd`、`TaskListThumbnailWnd`、`IME`、`MSCTFIME UI`，以及所有 `ShadowWnd@*`
 
 输出示例：
 
