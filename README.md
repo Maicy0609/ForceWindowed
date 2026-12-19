@@ -34,6 +34,8 @@ OPTIONS:
         --force       即使窗口看起来已经是普通窗口也强制改一遍
         --watch N     持续监控 N 秒，窗口若被应用改回全屏就再次还原
         --no-elevate  不自动提权（用于排查单窗口错误码）
+        --topmost     把自己的控制台窗口强制置顶（交互模式默认开启）
+        --no-topmost  不置顶自己的控制台窗口
     -h, --help        帮助
 ```
 
@@ -69,6 +71,10 @@ forcewindowed -i                       # 同上，可再叠加 --percent / --siz
 - 启动时未提权会问一句「以管理员身份重启本工具？[Y/n]」，默认 Y 会通过 UAC 在新窗口里打开提权后的交互会话；
   选 n 也能用，只是高权限进程的窗口会报 `被拒绝`，并提示原因
 - 交互模式下指定编号即视为显式选择，不再要求窗口必须像全屏
+- **自己的控制台窗口自动置顶**：交互模式启动时把宿主窗口设成 `HWND_TOPMOST`，并在每轮刷新时重新压一次，
+  避免被目标全屏窗口盖住；设置后还会回读 `WS_EX_TOPMOST` 校验，失败会打印 note。
+  Windows Terminal 下 `GetConsoleWindow()` 返回的是隐藏的 `PseudoConsoleWindow`，程序会沿 owner 链找到
+  真正的 `CASCADIA_HOSTING_WINDOW_CLASS` 终端窗口再置顶（经典 conhost 直接命中），实在找不到才退回标题匹配。
 
 ## 安全过滤
 

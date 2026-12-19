@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Security::*;
-use windows_sys::Win32::System::Console::SetConsoleOutputCP;
+use windows_sys::Win32::System::Console::{GetConsoleTitleW, GetConsoleWindow, SetConsoleOutputCP};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext;
@@ -120,6 +120,8 @@ struct Options {
     watch_secs: u64,
     no_elevate: bool,
     interactive: bool,
+    topmost: bool,
+    no_topmost: bool,
 }
 
 fn print_help() {
@@ -141,6 +143,8 @@ fn print_help() {
         "        --force       windowify even if the window does not look fullscreen/borderless",
         "        --watch N     keep watching for N seconds and re-apply if the app reverts",
         "        --no-elevate  do not self-elevate (may fail with access denied)",
+        "        --topmost     pin this tool's own console window on top (default in -i mode)",
+        "        --no-topmost  never pin this tool's own console window",
         "    -h, --help        show this help",
         "",
         "EXAMPLES:",
@@ -162,6 +166,8 @@ fn parse_opts(args: &[String]) -> Result<Options, String> {
         watch_secs: 0,
         no_elevate: false,
         interactive: false,
+        topmost: false,
+        no_topmost: false,
     };
     let mut i = 0;
     while i < args.len() {
@@ -175,6 +181,8 @@ fn parse_opts(args: &[String]) -> Result<Options, String> {
             "--list" => o.list_only = true,
             "--force" => o.force = true,
             "--no-elevate" => o.no_elevate = true,
+            "--topmost" => o.topmost = true,
+            "--no-topmost" => o.no_topmost = true,
             "-s" | "--size" => {
                 i += 1;
                 let v = args.get(i).ok_or("--size needs WxH")?;
@@ -693,6 +701,89 @@ fn relaunch_elevated_detached(args: &[String]) -> Result<(), String> {
     }
 }
 
+// ---------------------------------------------------------------- topmost self
+
+/// Find the visible top-level window that hosts our console.
+/// Classic conhost: GetConsoleWindow() is already it. Windows Terminal / ConPTY:
+/// that handle is a "PseudoConsoleWindow" owned by the real terminal window, so
+/// follow the owner chain (and GetAncestor as a fallback), then try to match the
+/// console title against visible top-level windows.
+unsafe fn own_console_window() -> Option<HWND> {
+    let h = GetConsoleWindow();
+    if !h.is_null() {
+        let mut cur = h;
+        for _ in 0..8 {
+            if IsWindowVisible(cur) != 0 && GetWindow(cur, GW_OWNER).is_null() {
+                return Some(cur);
+            }
+            let owner = GetWindow(cur, GW_OWNER);
+            if !owner.is_null() && owner != cur {
+                cur = owner;
+                continue;
+            }
+            let root = GetAncestor(cur, GA_ROOT);
+            if !root.is_null() && root != cur {
+                cur = root;
+                continue;
+            }
+            break;
+        }
+    }
+
+    // title match fallback (Windows Terminal mirrors the console title)
+    let mut tbuf = [0u16; 512];
+    let tn = GetConsoleTitleW(tbuf.as_mut_ptr(), tbuf.len() as u32);
+    if tn == 0 {
+        return None;
+    }
+    let console_title = from_wide(&tbuf[..tn as usize]);
+    if console_title.is_empty() {
+        return None;
+    }
+    struct TCtx<'a> {
+        title: &'a str,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut TCtx);
+        if ctx.found.is_some() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        if GetWindow(hwnd, GW_OWNER).is_null() && window_title(hwnd) == ctx.title {
+            ctx.found = Some(hwnd);
+        }
+        1
+    }
+    let mut ctx = TCtx {
+        title: &console_title,
+        found: None,
+    };
+    EnumWindows(Some(find_cb), &mut ctx as *mut _ as LPARAM);
+    ctx.found
+}
+
+fn pin_own_console_topmost() -> Option<HWND> {
+    unsafe {
+        let h = own_console_window()?;
+        let ok = SetWindowPos(
+            h,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        // verify it really is topmost now
+        let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+        if ok == 0 || (ex & WS_EX_TOPMOST) == 0 {
+            None
+        } else {
+            Some(h)
+        }
+    }
+}
+
 // ---------------------------------------------------------------- interactive
 
 fn trunc(s: &str, n: usize) -> String {
@@ -715,6 +806,19 @@ fn interactive_session(opts: &Options, args: &[String]) {
         is_elevated()
     ));
 
+    if !opts.no_topmost {
+        match pin_own_console_topmost() {
+            Some(h) => unsafe {
+                out.line(&format!(
+                    "console window 0x{:X} class {} pinned topmost",
+                    h as usize,
+                    window_class(h)
+                ))
+            },
+            None => out.line("note: could not locate this console's window to pin it topmost"),
+        }
+    }
+
     if !is_elevated() && !opts.no_elevate {
         print!("当前未提权，高权限进程的窗口会被拒绝访问。以管理员身份重启本工具？[Y/n] ");
         let _ = std::io::stdout().flush();
@@ -734,6 +838,10 @@ fn interactive_session(opts: &Options, args: &[String]) {
     }
 
     loop {
+        // re-assert topmost every round: a fullscreen target may have stolen it
+        if !opts.no_topmost {
+            let _ = pin_own_console_topmost();
+        }
         let procs = snapshot_processes();
         let pmap: HashMap<u32, String> = procs.into_iter().collect();
         let mut wins = collect_windows(None);
@@ -885,6 +993,10 @@ fn main() {
     if opts.interactive {
         interactive_session(&opts, &args);
         std::process::exit(0);
+    }
+
+    if opts.topmost && !opts.no_topmost {
+        let _ = pin_own_console_topmost();
     }
 
     // Only elevated processes can touch windows of higher-integrity targets
