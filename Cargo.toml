@@ -1,0 +1,29 @@
+[package]
+name = "forcewindowed"
+version = "0.1.0"
+edition = "2021"
+description = "Force fullscreen / borderless windows back to normal windowed mode (with self-elevation)"
+
+[[bin]]
+name = "forcewindowed"
+path = "src/main.rs"
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
